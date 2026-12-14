@@ -2,6 +2,7 @@ import { DetectedProblem, ProblemDifficulty } from '../types/problem';
 
 export class LeetCodeDetector {
   private lastDetectedSlug: string | null = null;
+  private lastReportedKey: string | null = null;
   private onProblemDetectedCallback?: (problem: DetectedProblem) => void;
 
   constructor(onProblemDetected?: (problem: DetectedProblem) => void) {
@@ -95,6 +96,7 @@ export class LeetCodeDetector {
     const slug = this.extractSlug();
     if (!slug) {
       this.lastDetectedSlug = null;
+      this.lastReportedKey = null;
       return null;
     }
 
@@ -112,6 +114,13 @@ export class LeetCodeDetector {
 
     if (this.lastDetectedSlug !== slug) {
       this.lastDetectedSlug = slug;
+    }
+
+    // Re-fire when the resolved problem content changes (e.g. difficulty or title
+    // renders after the initial detection) so the background never keeps stale data.
+    const key = `${slug}|${problemId ?? ''}|${title}|${difficulty}`;
+    if (key !== this.lastReportedKey) {
+      this.lastReportedKey = key;
       if (this.onProblemDetectedCallback) {
         this.onProblemDetectedCallback(problem);
       }

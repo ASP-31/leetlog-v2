@@ -33,6 +33,15 @@ export class SyncManager {
     const existingSolution = await this.api.getFile(owner, repo, solutionPath);
     const existingReadme = await this.api.getFile(owner, repo, readmePath);
 
+    const contentUnchanged =
+      existingSolution?.content === solutionContent &&
+      existingReadme?.content === readmeContent;
+
+    if (contentUnchanged) {
+      console.log(`[LeetLog] ${titleSlug} content unchanged, skipping commit`);
+      return;
+    }
+
     const files = [
       { path: solutionPath, content: solutionContent, sha: existingSolution?.sha },
       { path: readmePath, content: readmeContent, sha: existingReadme?.sha },
@@ -43,6 +52,13 @@ export class SyncManager {
       : `Add: ${problem.title} (${problem.language})`;
 
     await this.api.commitMultipleFiles(owner, repo, files, commitMessage, settings.githubBranch);
+
+    // Read the file back from GitHub. Without this, a commit that never landed
+    // would look like a success.
+    const stored = await this.api.getFile(owner, repo, solutionPath);
+    if (!stored?.content || stored.content.trim() !== solutionContent.trim()) {
+      throw new Error('GitHub check failed: the solution file is not in the repository');
+    }
   }
 
   async ensureRepoExists(): Promise<string> {

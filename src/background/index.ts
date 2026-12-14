@@ -1,10 +1,12 @@
 import { ExtensionMessage } from '../types/messages';
 import { DetectedProblem, SolvedProblem, createSolvedProblem } from '../types/problem';
+import { SyncJob } from '../types/github';
 import { storage } from '../utils/storage';
 
 console.log('[LeetLog] Background service worker initialized');
 
 let cachedActiveProblem: DetectedProblem | null = null;
+let queueProcessing = false;
 
 chrome.runtime.onInstalled.addListener(async (details) => {
   console.log('[LeetLog] Extension installed or updated:', details.reason);
@@ -13,7 +15,11 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   await storage.get('settings');
   await storage.get('syncQueue');
   await storage.get('streak');
+  processSyncQueue();
 });
+
+processSyncQueue();
+fillRevisionSchedules();
 
 chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendResponse) => {
   console.log('[LeetLog] Background received:', message.type, 'from tab:', sender.tab?.id);
@@ -26,16 +32,7 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
   }
 
   if (message.type === 'GET_CURRENT_PROBLEM') {
-    if (cachedActiveProblem) {
-      sendResponse({
-        type: 'GET_CURRENT_PROBLEM_RESPONSE',
-        payload: { problem: cachedActiveProblem },
-      });
-      return true;
-    }
-
-    storage.get('activeProblem').then((problem) => {
-      cachedActiveProblem = problem;
+    resolveCurrentProblem().then((problem) => {
       sendResponse({
         type: 'GET_CURRENT_PROBLEM_RESPONSE',
         payload: { problem },
@@ -103,19 +100,57 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
   if (message.type === 'SYNC_TO_GITHUB') {
     handleSyncToGithub(message.payload.titleSlug)
       .then((result) => sendResponse({ success: true, result }))
-      .catch((err) => sendResponse({ success: false, error: String(err) }));
+      .catch((err) =>
+        sendResponse({ success: false, error: err instanceof Error ? err.message : String(err) }),
+      );
     return true;
   }
 
   return false;
 });
 
+function slugFromUrl(url: string | undefined): string | null {
+  const match = url?.match(/\/problems\/([^/?#]+)/);
+  return match ? match[1] : null;
+}
+
+async function resolveCurrentProblem(): Promise<DetectedProblem | null> {
+  if (!cachedActiveProblem) {
+    cachedActiveProblem = await storage.get('activeProblem');
+  }
+
+  let activeTab: chrome.tabs.Tab | undefined;
+  try {
+    [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch {
+    return cachedActiveProblem;
+  }
+
+  // Serve a problem only for the tab the popup was opened on.
+  const activeSlug = slugFromUrl(activeTab?.url);
+  if (cachedActiveProblem && cachedActiveProblem.titleSlug !== activeSlug) {
+    cachedActiveProblem = null;
+    await storage.set('activeProblem', null);
+  }
+
+  // The page reports a problem once per page. Ask it again after a clear, or
+  // when the tab shows a problem the worker has not seen yet.
+  if (!cachedActiveProblem && activeSlug && activeTab?.id != null) {
+    chrome.tabs.sendMessage(activeTab.id, { type: 'REQUEST_PROBLEM' }).catch(() => {});
+  }
+
+  return cachedActiveProblem;
+}
+
 async function handleSubmission(
   problem: DetectedProblem,
   submission: { accepted: boolean; language: string; runtime?: number; memory?: number },
   code: string,
 ): Promise<SolvedProblem> {
-  const existing = await storage.getSolvedProblem(problem.titleSlug);
+  const [existing, settings] = await Promise.all([
+    storage.getSolvedProblem(problem.titleSlug),
+    storage.get('settings'),
+  ]);
 
   let solved: SolvedProblem;
   if (existing) {
@@ -127,10 +162,14 @@ async function handleSubmission(
       submittedAt: Date.now(),
       runtime: submission.runtime,
       memory: submission.memory,
+      // A new accepted solve starts the revision schedule again.
       needsRevision: true,
+      revisionSchedule:
+        existing.revisionSchedule.length > 0 ? existing.revisionSchedule : settings.revisionSchedule,
+      revisionDates: [],
+      lastRevised: undefined,
     };
   } else {
-    const settings = await storage.get('settings');
     solved = createSolvedProblem(
       problem,
       submission.language,
@@ -144,8 +183,14 @@ async function handleSubmission(
   await storage.upsertSolvedProblem(solved);
   await storage.updateStreak();
 
-  const settings = await storage.get('settings');
-  if (settings.autoSync && settings.githubToken && settings.githubRepo) {
+  const contentChanged =
+    !existing ||
+    solved.solution !== existing.solution ||
+    solved.language !== existing.language ||
+    solved.runtime !== existing.runtime ||
+    solved.memory !== existing.memory;
+
+  if (settings.autoSync && settings.githubToken && settings.githubRepo && contentChanged) {
     await queueSync(solved);
   }
 
@@ -153,7 +198,48 @@ async function handleSubmission(
   return solved;
 }
 
+// Saved problems from older versions can have no revision schedule, which
+// made them show as mastered. Fill them from the current settings.
+async function fillRevisionSchedules(): Promise<void> {
+  const [problems, settings] = await Promise.all([
+    storage.get('problems'),
+    storage.get('settings'),
+  ]);
+
+  const missing = problems.filter((problem) => !problem.revisionSchedule?.length);
+  if (missing.length === 0) return;
+
+  for (const problem of missing) {
+    problem.revisionSchedule = settings.revisionSchedule;
+  }
+
+  await storage.set('problems', problems);
+  console.log(`[LeetLog] Filled revision schedule for ${missing.length} problem(s)`);
+}
+
 async function queueSync(solved: SolvedProblem): Promise<void> {
+  const queue = await storage.getSyncQueue();
+
+  for (const job of queue) {
+    if (job.titleSlug === solved.titleSlug && job.status === 'completed') {
+      await storage.removeSyncJob(job.id);
+    }
+  }
+
+  const active = queue.find(
+    (job) =>
+      job.titleSlug === solved.titleSlug &&
+      !isStaleSync(job) &&
+      (job.status === 'pending' ||
+        job.status === 'syncing' ||
+        (job.status === 'failed' && job.attempts < job.maxAttempts))
+  );
+
+  if (active) {
+    console.log(`[LeetLog] Sync already queued for ${solved.titleSlug}, skipping duplicate`);
+    return;
+  }
+
   const job = {
     id: `sync-${solved.titleSlug}-${Date.now()}`,
     problemId: solved.problemId || solved.titleSlug,
@@ -168,43 +254,87 @@ async function queueSync(solved: SolvedProblem): Promise<void> {
   processSyncQueue();
 }
 
+const STALE_SYNC_MS = 2 * 60 * 1000;
+
+// A job left in 'syncing' means the service worker stopped mid-run.
+function isStaleSync(job: SyncJob): boolean {
+  return job.status === 'syncing' && Date.now() - (job.lastAttempt ?? 0) > STALE_SYNC_MS;
+}
+
 async function processSyncQueue(): Promise<void> {
-  const queue = await storage.getSyncQueue();
-  const pending = queue.filter(j => j.status === 'pending' || j.status === 'failed');
+  if (queueProcessing) return;
+  queueProcessing = true;
 
-  for (const job of pending) {
-    if (job.attempts >= job.maxAttempts) continue;
+  try {
+    const queue = await storage.getSyncQueue();
+    const pending = queue.filter(
+      (job) =>
+        job.attempts < job.maxAttempts &&
+        (job.status === 'pending' || job.status === 'failed' || isStaleSync(job)),
+    );
 
-    await storage.updateSyncJob(job.id, { status: 'syncing', attempts: job.attempts + 1, lastAttempt: Date.now() });
+    for (const job of pending) {
+      const attempts = job.attempts + 1;
+      await storage.updateSyncJob(job.id, { status: 'syncing', attempts, lastAttempt: Date.now() });
 
-    try {
-      const { SyncManager } = await import('../github/sync');
-      const sync = new SyncManager();
-      await sync.syncProblem(job.titleSlug);
+      try {
+        await syncProblemToGithub(job.titleSlug);
+        await storage.updateSyncJob(job.id, { status: 'completed' });
+      } catch (err) {
+        const backoff = Math.min(1000 * Math.pow(2, attempts), 300000);
+        console.warn(`[LeetLog] Sync failed for ${job.titleSlug}, retry in ${backoff}ms:`, err);
+        await storage.updateSyncJob(job.id, { status: 'failed', attempts, error: errorText(err) });
 
-      await storage.updateSyncJob(job.id, { status: 'completed' });
-      await storage.updateSolvedProblem(job.titleSlug, { syncedToGitHub: true, lastSyncAttempt: Date.now(), syncError: undefined });
-    } catch (err) {
-      const backoff = Math.min(1000 * Math.pow(2, job.attempts), 300000);
-      console.warn(`[LeetLog] Sync failed for ${job.titleSlug}, retry in ${backoff}ms:`, err);
-      await storage.updateSyncJob(job.id, { status: 'failed', error: String(err) });
-
-      setTimeout(() => processSyncQueue(), backoff);
+        setTimeout(() => processSyncQueue(), backoff);
+      }
     }
+  } finally {
+    queueProcessing = false;
   }
 }
 
+// Manual sync: send this problem now and report the result to the popup.
+// Automatic sync uses the same work, through the queue and its retries.
 async function handleSyncToGithub(titleSlug: string): Promise<{ synced: boolean }> {
-  const problem = await storage.getSolvedProblem(titleSlug);
-  if (!problem) throw new Error('Problem not found');
-
   const settings = await storage.get('settings');
   if (!settings.githubToken || !settings.githubRepo) {
     throw new Error('GitHub not configured');
   }
 
-  await queueSync(problem);
+  // The problem is sent now, so queued retries for it are not needed.
+  const queue = await storage.getSyncQueue();
+  for (const job of queue) {
+    if (job.titleSlug === titleSlug) await storage.removeSyncJob(job.id);
+  }
+
+  await syncProblemToGithub(titleSlug);
   return { synced: true };
+}
+
+function errorText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 200);
+}
+
+// Sends one problem to GitHub, checks the file there, and records the result.
+// Throws when GitHub fails, so the caller can retry or show the error.
+async function syncProblemToGithub(titleSlug: string): Promise<void> {
+  try {
+    const { SyncManager } = await import('../github/sync');
+    await new SyncManager().syncProblem(titleSlug);
+  } catch (err) {
+    await storage.updateSolvedProblem(titleSlug, {
+      syncedToGitHub: false,
+      lastSyncAttempt: Date.now(),
+      syncError: errorText(err),
+    });
+    throw err;
+  }
+
+  await storage.updateSolvedProblem(titleSlug, {
+    syncedToGitHub: true,
+    lastSyncAttempt: Date.now(),
+    syncError: undefined,
+  });
 }
 
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
