@@ -37,7 +37,7 @@ export const RevisionQueue: React.FC<RevisionQueueProps> = ({ problems }) => {
             <div key={problem.titleSlug} className="revision-row">
               <span className="revision-problem-name">{problem.title}</span>
               <span className={`revision-days ${days === 0 ? 'due-now' : ''}`}>
-                {days === 0 ? 'Due now' : `${days}d`}
+                {days === null ? 'Done' : days === 0 ? 'Due now' : `${days}d`}
               </span>
             </div>
           );

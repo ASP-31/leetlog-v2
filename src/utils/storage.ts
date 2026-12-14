@@ -1,6 +1,7 @@
 import { DetectedProblem, SolvedProblem } from '../types/problem';
 import { UserSettings, DEFAULT_SETTINGS, StreakData } from '../types/settings';
 import { SyncJob } from '../types/github';
+import { localDateKey } from './stats';
 
 export interface StorageSchema {
   activeProblem: DetectedProblem | null;
@@ -89,13 +90,13 @@ export const storage = {
 
   async updateStreak(): Promise<StreakData> {
     const streak = await storage.get('streak');
-    const today = new Date().toISOString().split('T')[0];
+    const today = localDateKey();
 
     if (streak.lastSolvedDate === today) {
       return streak;
     }
 
-    const yesterday = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+    const yesterday = localDateKey(new Date(Date.now() - 86400000));
     let newStreak: StreakData;
 
     if (streak.lastSolvedDate === yesterday) {

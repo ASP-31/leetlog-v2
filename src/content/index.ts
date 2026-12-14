@@ -1,7 +1,11 @@
 import { LeetCodeDetector } from './detector';
 import { SubmissionDetector } from './submission-detector';
 import { CodeExtractor } from './code-extractor';
-import { ProblemDetectedMessage, SubmissionDetectedMessage } from '../types/messages';
+import {
+  ExtensionMessage,
+  ProblemDetectedMessage,
+  SubmissionDetectedMessage,
+} from '../types/messages';
 import { DetectedProblem } from '../types/problem';
 
 console.log('[LeetLog] Content script initialized on', window.location.href);
@@ -9,26 +13,32 @@ console.log('[LeetLog] Content script initialized on', window.location.href);
 let currentProblem: DetectedProblem | null = null;
 const codeExtractor = new CodeExtractor();
 
-const detector = new LeetCodeDetector(async (problem) => {
-  console.log('[LeetLog] Problem detected:', problem);
-  currentProblem = problem;
-
-  const message: ProblemDetectedMessage = {
-    type: 'PROBLEM_DETECTED',
-    payload: problem,
-  };
-
+function sendToBackground(message: ExtensionMessage, onResponse?: (response: unknown) => void): void {
   try {
     chrome.runtime.sendMessage(message, (response) => {
       if (chrome.runtime.lastError) {
         console.debug('[LeetLog] Background message error:', chrome.runtime.lastError.message);
-      } else {
-        console.log('[LeetLog] Background acknowledged:', response);
+        return;
       }
+      onResponse?.(response);
     });
   } catch (err) {
     console.warn('[LeetLog] Could not send message to background:', err);
   }
+}
+
+function reportProblem(problem: DetectedProblem): void {
+  currentProblem = problem;
+  const message: ProblemDetectedMessage = {
+    type: 'PROBLEM_DETECTED',
+    payload: problem,
+  };
+  sendToBackground(message, (response) => console.log('[LeetLog] Background acknowledged:', response));
+}
+
+const detector = new LeetCodeDetector((problem) => {
+  console.log('[LeetLog] Problem detected:', problem);
+  reportProblem(problem);
 });
 
 const submissionDetector = new SubmissionDetector(async (submission) => {
@@ -42,7 +52,7 @@ const submissionDetector = new SubmissionDetector(async (submission) => {
     return;
   }
 
-  const extracted = codeExtractor.extract(submission.language);
+  const extracted = await codeExtractor.extract(submission.language);
   if (!extracted) {
     console.warn('[LeetLog] Could not extract code from editor');
     return;
@@ -62,17 +72,16 @@ const submissionDetector = new SubmissionDetector(async (submission) => {
     },
   };
 
-  try {
-    chrome.runtime.sendMessage(message, (response) => {
-      if (chrome.runtime.lastError) {
-        console.debug('[LeetLog] Submission message error:', chrome.runtime.lastError.message);
-      } else {
-        console.log('[LeetLog] Background processed submission:', response);
-      }
-    });
-  } catch (err) {
-    console.warn('[LeetLog] Could not send submission to background:', err);
-  }
+  sendToBackground(message, (response) => console.log('[LeetLog] Background processed submission:', response));
+});
+
+// The popup asks for the current problem when its cached copy is missing or
+// belongs to another tab. Report the current page again.
+chrome.runtime.onMessage.addListener((message: { type?: string }) => {
+  if (message?.type !== 'REQUEST_PROBLEM') return;
+
+  const problem = detector.detect();
+  if (problem) reportProblem(problem);
 });
 
 detector.startObserving();

@@ -61,27 +61,26 @@ export class GitHubApi {
   }
 
   async getFile(owner: string, repo: string, path: string): Promise<GitHubFile | null> {
-    try {
-      const response = await fetch(`${this.baseUrl}/repos/${owner}/${repo}/contents/${path}`, {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          Authorization: `Bearer ${(await storage.get('settings')).githubToken}`,
-        },
-      });
+    const response = await fetch(`${this.baseUrl}/repos/${owner}/${repo}/contents/${path}`, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${(await storage.get('settings')).githubToken}`,
+      },
+    });
 
-      if (response.status === 404) return null;
-      if (!response.ok) throw new Error(`GitHub API error ${response.status}`);
-
-      const data = await response.json();
-      return {
-        path: data.path,
-        name: data.name,
-        sha: data.sha,
-        content: data.content ? atob(data.content) : undefined,
-      };
-    } catch {
-      return null;
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(`GitHub API error ${response.status}: ${body}`);
     }
+
+    const data = await response.json();
+    return {
+      path: data.path,
+      name: data.name,
+      sha: data.sha,
+      content: data.content ? atob(data.content) : undefined,
+    };
   }
 
   async createOrUpdateFile(

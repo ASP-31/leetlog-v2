@@ -1,6 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { DetectedProblem, SolvedProblem } from '../types/problem';
-import { GetCurrentProblemMessage, GetCurrentProblemResponse } from '../types/messages';
+import {
+  GetCurrentProblemMessage,
+  GetCurrentProblemResponse,
+  SyncToGithubMessage,
+} from '../types/messages';
 import { storage } from '../utils/storage';
 import { ConfidenceRating } from './components/ConfidenceRating';
 import { TopicPicker } from './components/TopicPicker';
@@ -29,6 +33,13 @@ export const App: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [syncStatus, setSyncStatus] = useState<'monitoring' | 'synced' | 'idle'>('idle');
   const [showMetadataForm, setShowMetadataForm] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const problemRef = useRef<DetectedProblem | null>(null);
+
+  useEffect(() => {
+    problemRef.current = problem;
+  }, [problem]);
 
   const fetchActiveProblem = async () => {
     setLoading(true);
@@ -81,13 +92,18 @@ export const App: React.FC = () => {
           const newProblem = changes.activeProblem.newValue as DetectedProblem | null;
           setProblem(newProblem);
           setSyncStatus(newProblem ? 'monitoring' : 'idle');
+          setSyncMessage(null);
           checkIfSolved(newProblem);
         }
         if (changes.problems) {
+          const problems = (changes.problems.newValue as SolvedProblem[]) || [];
+          const activeSlug = problemRef.current?.titleSlug;
           setSolvedProblem((current) => {
-            const problems = changes.problems.newValue as SolvedProblem[];
-            if (!current) return current;
-            return problems.find(p => p.titleSlug === current.titleSlug) ?? current;
+            const slug = activeSlug ?? current?.titleSlug;
+            if (!slug) return current;
+            // Show a problem that was solved while the popup was open,
+            // and hide it if it is no longer stored.
+            return problems.find(p => p.titleSlug === slug) ?? null;
           });
         }
       };
@@ -102,10 +118,47 @@ export const App: React.FC = () => {
     setShowMetadataForm(false);
   };
 
+  const handleSyncNow = () => {
+    if (!solvedProblem) return;
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+
+    setSyncing(true);
+    setSyncMessage({ ok: true, text: 'Sending to GitHub...' });
+
+    const message: SyncToGithubMessage = {
+      type: 'SYNC_TO_GITHUB',
+      payload: { titleSlug: solvedProblem.titleSlug },
+    };
+    chrome.runtime.sendMessage(
+      message,
+      (response?: { success?: boolean; error?: string }) => {
+        setSyncing(false);
+        if (chrome.runtime.lastError) {
+          setSyncMessage({ ok: false, text: chrome.runtime.lastError.message || 'Message failed' });
+          return;
+        }
+        setSyncMessage(
+          response?.success
+            ? { ok: true, text: 'Synced to GitHub. The file is checked in your repo.' }
+            : { ok: false, text: `Sync failed: ${response?.error || 'unknown error'}` },
+        );
+      },
+    );
+  };
+
   const updateMetadata = (updates: Partial<Pick<SolvedProblem, 'topics' | 'patterns' | 'confidence' | 'notes' | 'mistakes'>>) => {
     if (!solvedProblem) return;
     setSolvedProblem({ ...solvedProblem, ...updates });
   };
+
+  const syncText =
+    syncMessage?.text ??
+    (solvedProblem?.syncedToGitHub
+      ? 'Synced to GitHub'
+      : solvedProblem?.syncError
+        ? `Sync failed: ${solvedProblem.syncError}`
+        : 'Not synced to GitHub');
+  const syncFailed = syncMessage ? !syncMessage.ok : Boolean(solvedProblem?.syncError);
 
   const getDifficultyClass = (diff: string) => {
     switch (diff.toLowerCase()) {
@@ -223,6 +276,24 @@ export const App: React.FC = () => {
                 >
                   {showMetadataForm ? 'Cancel' : 'Add Metadata'}
                 </button>
+
+                <div className="solved-info">
+                  <span
+                    className="solved-lang"
+                    style={{ wordBreak: 'break-word', color: syncFailed ? '#f87171' : undefined }}
+                  >
+                    {syncText}
+                  </span>
+                  {!solvedProblem.syncedToGitHub && (
+                    <button
+                      className="btn btn-sm btn-secondary"
+                      onClick={handleSyncNow}
+                      disabled={syncing}
+                    >
+                      {syncing ? 'Syncing...' : 'Sync now'}
+                    </button>
+                  )}
+                </div>
 
                 {showMetadataForm && (
                   <div className="metadata-form">

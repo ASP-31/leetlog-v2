@@ -1,4 +1,5 @@
 import { SolvedProblem } from '../types/problem';
+import { getNextRevisionDate } from './revision';
 
 export interface DifficultyStats {
   total: number;
@@ -24,6 +25,15 @@ export interface DashboardStats {
   topPatterns: PatternStats[];
   recentProblems: SolvedProblem[];
   weeklyActivity: Record<string, number>;
+}
+
+// Local calendar day key (YYYY-MM-DD). Using the local day keeps streaks and
+// weekly activity correct for users who are not in UTC.
+export function localDateKey(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
 export function computeStats(problems: SolvedProblem[]): DashboardStats {
@@ -64,12 +74,12 @@ export function computeStats(problems: SolvedProblem[]): DashboardStats {
   const now = Date.now();
   for (let i = 6; i >= 0; i--) {
     const date = new Date(now - i * 86400000);
-    const key = date.toISOString().split('T')[0];
+    const key = localDateKey(date);
     weeklyActivity[key] = 0;
   }
 
   for (const problem of problems) {
-    const date = new Date(problem.submittedAt).toISOString().split('T')[0];
+    const date = localDateKey(new Date(problem.submittedAt));
     if (date in weeklyActivity) {
       weeklyActivity[date]++;
     }
@@ -96,26 +106,13 @@ export function getRevisionStats(problems: SolvedProblem[]): {
   let dueThisWeek = 0;
 
   for (const problem of problems) {
-    if (!problem.needsRevision) continue;
+    const nextRevision = getNextRevisionDate(problem);
+    if (nextRevision === null) continue;
 
-    if (problem.revisionDates.length === 0) {
+    if (nextRevision <= now) {
       dueToday++;
+    } else if (nextRevision <= weekFromNow) {
       dueThisWeek++;
-      continue;
-    }
-
-    const lastRevision = problem.revisionDates[problem.revisionDates.length - 1];
-
-    for (const day of problem.revisionSchedule) {
-      const revisionDate = lastRevision + day * 24 * 60 * 60 * 1000;
-      if (revisionDate <= now) {
-        dueToday++;
-        break;
-      }
-      if (revisionDate <= weekFromNow) {
-        dueThisWeek++;
-        break;
-      }
     }
   }
 

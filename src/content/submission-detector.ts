@@ -31,6 +31,8 @@ const MEMORY_SELECTORS = [
 
 export class SubmissionDetector {
   private lastSubmissionTime = 0;
+  private lastReportedSignature: string | null = null;
+  private lastUrl = '';
   private onSubmissionCallback?: (result: SubmissionResult) => void;
   private observer: MutationObserver | null = null;
 
@@ -58,12 +60,24 @@ export class SubmissionDetector {
   }
 
   private checkForSubmissionResult(): void {
+    // Reset the duplicate guard only when the page changes, not on a short
+    // render gap. Otherwise one acceptance can be reported twice.
+    if (window.location.pathname !== this.lastUrl) {
+      this.lastUrl = window.location.pathname;
+      this.lastReportedSignature = null;
+    }
+
     const result = this.extractSubmissionResult();
     if (!result) return;
 
+    const signature = `${result.accepted}|${result.language}|${result.runtime}|${result.memory}`;
+    if (signature === this.lastReportedSignature) return;
+
     const now = Date.now();
     if (now - this.lastSubmissionTime < 10000) return;
+
     this.lastSubmissionTime = now;
+    this.lastReportedSignature = signature;
 
     console.log('[LeetLog] Submission detected:', result);
     this.onSubmissionCallback?.(result);
@@ -74,8 +88,8 @@ export class SubmissionDetector {
     if (accepted === null) return null;
 
     const language = this.extractLanguage();
-    const runtime = this.extractMetric(RUNTIME_SELECTORS);
-    const memory = this.extractMetric(MEMORY_SELECTORS);
+    const runtime = this.extractMetricByLabel('Runtime') ?? this.extractMetric(RUNTIME_SELECTORS);
+    const memory = this.extractMetricByLabel('Memory') ?? this.extractMetric(MEMORY_SELECTORS);
     const statusText = accepted ? 'Accepted' : 'Not Accepted';
 
     return {
@@ -107,9 +121,8 @@ export class SubmissionDetector {
     }
 
     const allText = document.body.textContent?.toLowerCase() || '';
-    if (allText.includes('accepted') && (allText.includes('runtime') || allText.includes('击败'))) {
-      return true;
-    }
+    const hasJudgeMetrics = /(runtime|memory)/.test(allText) && /(beats?[\s\d.,]+%|击败)/.test(allText);
+    if (allText.includes('accepted') && hasJudgeMetrics) return true;
 
     return null;
   }
@@ -127,8 +140,8 @@ export class SubmissionDetector {
     }
 
     const langPatterns = [
-      { regex: /python/i, lang: 'python' },
       { regex: /python3/i, lang: 'python3' },
+      { regex: /python/i, lang: 'python' },
       { regex: /javascript/i, lang: 'javascript' },
       { regex: /typescript/i, lang: 'typescript' },
       { regex: /java(?!script)/i, lang: 'java' },
@@ -149,6 +162,9 @@ export class SubmissionDetector {
       }
     }
 
+    const languageLabel = this.extractValueByLabel('Language');
+    if (languageLabel) return languageLabel.trim();
+
     return 'unknown';
   }
 
@@ -156,17 +172,37 @@ export class SubmissionDetector {
     for (const selector of selectors) {
       const el = document.querySelector(selector);
       if (el) {
-        const text = el.textContent || '';
-        const numMatch = text.match(/([\d,]+\.?\d*)\s*(ms|s|mb|gb)?/i);
-        if (numMatch) {
-          const value = parseFloat(numMatch[1].replace(',', ''));
-          const unit = numMatch[2]?.toLowerCase();
-          if (unit === 's') return value * 1000;
-          if (unit === 'gb') return value * 1024;
-          return value;
-        }
+        const value = this.parseMetric(el.textContent || '');
+        if (value !== undefined) return value;
       }
     }
     return undefined;
+  }
+
+  private parseMetric(text: string): number | undefined {
+    const numMatch = text.match(/([\d,]+\.?\d*)\s*(ms|s|mb|gb)?/i);
+    if (!numMatch) return undefined;
+    const value = parseFloat(numMatch[1].replace(',', ''));
+    const unit = numMatch[2]?.toLowerCase();
+    if (unit === 's') return value * 1000;
+    if (unit === 'gb') return value * 1024;
+    return value;
+  }
+
+  private extractMetricByLabel(label: string): number | undefined {
+    const value = this.extractValueByLabel(label);
+    return value ? this.parseMetric(value) : undefined;
+  }
+
+  private extractValueByLabel(label: string): string | null {
+    const elements = Array.from(document.querySelectorAll('div, span, td, th'));
+    for (const el of elements) {
+      if ((el.textContent || '').trim() !== label) continue;
+      const parent = el.parentElement;
+      const parentText = (parent && parent.textContent ? parent.textContent : '') || '';
+      const value = parentText.replace(label, '').trim();
+      if (value) return value;
+    }
+    return null;
   }
 }

@@ -32,6 +32,17 @@
         "https://leetcode.cn/problems/*"
       ],
       "js": [
+        "editor-bridge.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://leetcode.com/problems/*",
+        "https://leetcode.cn/problems/*"
+      ],
+      "js": [
         "content.js"
       ],
       "run_at": "document_idle"

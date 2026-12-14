@@ -15,7 +15,7 @@ export const WeeklyActivity: React.FC<WeeklyActivityProps> = ({ activity }) => {
       <div className="card-title">This Week</div>
       <div className="weekly-activity">
         {entries.map(([date, count]) => {
-          const dayIndex = new Date(date).getDay();
+          const dayIndex = new Date(`${date}T00:00:00`).getDay();
           const dayName = DAY_NAMES[dayIndex];
           const height = count > 0 ? Math.max(4, (count / maxCount) * 48) : 4;
 
